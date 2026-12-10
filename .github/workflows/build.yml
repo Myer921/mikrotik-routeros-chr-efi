@@ -110,31 +110,10 @@ jobs:
           lsblk -o NAME,SIZE,TYPE,FSTYPE /dev/nbd0 /dev/nbd1 || true
           [ -b /dev/nbd0p1 ] && [ -b /dev/nbd1p1 ]
 
-      - name: Format boot partition
-        run: |
-          sudo -E mkfs -t fat /dev/nbd1p1
-
-      - name: Mount and sync files
-        run: |
-          set -euo pipefail
-          sudo -E mkdir -p /mnt/chr-bios /mnt/chr-efi
-          sudo -E mount /dev/nbd0p1 /mnt/chr-bios
-          sudo -E mount /dev/nbd1p1 /mnt/chr-efi
-          sudo -E rsync -a /mnt/chr-bios/ /mnt/chr-efi/
-          sudo -E sync
-          A=$(sudo -E find /mnt/chr-bios -mindepth 1 | wc -l)
-          B=$(sudo -E find /mnt/chr-efi -mindepth 1 | wc -l)
-          echo "source entries: $A / target entries: $B"
-          sudo -E du -sh /mnt/chr-bios /mnt/chr-efi
-          if [ "$B" -eq 0 ] || [ "$A" -ne "$B" ]; then
-            echo "::error::boot partition sync mismatch (source=$A target=$B)"
-            sudo -E umount /mnt/chr-bios /mnt/chr-efi || true
-            exit 1
-          fi
-          sudo -E umount /mnt/chr-bios
-          sudo -E umount /mnt/chr-efi
-          sudo -E rmdir /mnt/chr-bios /mnt/chr-efi
-
+# Partition-table surgery runs *before* mkfs on purpose: the GPT metadata and
+      # the first sectors of partition 1 live in the same qcow2 cluster, and two
+      # concurrent read-modify-write streams over it lose data (that bug shipped
+      # images whose partition 1 kept its old ext2 head).
       - name: Convert partition table to GPT
         if: matrix.variant == 'gpt'
         run: |
@@ -225,6 +204,47 @@ jobs:
           fi
           echo "partition table OK for variant: $VARIANT"
 
+
+      - name: Reload partition table
+        run: |
+          sudo -E partprobe /dev/nbd1 || true
+          sudo -E blockdev --rereadpt /dev/nbd1 || true
+
+      - name: Assert boot partition offsets unchanged
+        run: |
+          set -euo pipefail
+          START=$(sudo -E sgdisk -i 1 /dev/nbd1 | awk '/^First sector/ {print $3}')
+          echo "partition 1 starts at sector $START"
+          if [ "$START" != "34" ]; then
+            echo "::error::partition 1 moved to sector $START; mkfs would land on the wrong offset"
+            exit 1
+          fi
+
+      - name: Format boot partition
+        run: |
+          sudo -E mkfs -t fat /dev/nbd1p1
+
+      - name: Mount and sync files
+        run: |
+          set -euo pipefail
+          sudo -E mkdir -p /mnt/chr-bios /mnt/chr-efi
+          sudo -E mount /dev/nbd0p1 /mnt/chr-bios
+          sudo -E mount /dev/nbd1p1 /mnt/chr-efi
+          sudo -E rsync -a /mnt/chr-bios/ /mnt/chr-efi/
+          sudo -E sync
+          A=$(sudo -E find /mnt/chr-bios -mindepth 1 | wc -l)
+          B=$(sudo -E find /mnt/chr-efi -mindepth 1 | wc -l)
+          echo "source entries: $A / target entries: $B"
+          sudo -E du -sh /mnt/chr-bios /mnt/chr-efi
+          if [ "$B" -eq 0 ] || [ "$A" -ne "$B" ]; then
+            echo "::error::boot partition sync mismatch (source=$A target=$B)"
+            sudo -E umount /mnt/chr-bios /mnt/chr-efi || true
+            exit 1
+          fi
+          sudo -E umount /mnt/chr-bios
+          sudo -E umount /mnt/chr-efi
+          sudo -E rmdir /mnt/chr-bios /mnt/chr-efi
+
       - name: Disconnect nbd
         if: always()
         run: |
@@ -248,6 +268,80 @@ jobs:
           qemu-img convert -f qcow2 -O vdi chr-efi.qcow2 ./Firmware/chr-efi.vdi
           qemu-img convert -f qcow2 -O raw chr-efi.qcow2 ./Firmware/chr-efi.img
           ls -l ./Firmware
+
+      - name: Verify built image (read back from the file we publish)
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          qemu-img convert -f qcow2 -O raw chr-efi.qcow2 /tmp/verify.raw
+          python3 - "$VARIANT" <<'PYVERIFY'
+          import struct, sys
+
+          variant = sys.argv[1]
+          data = open('/tmp/verify.raw', 'rb').read()
+          problems = []
+
+          def check(cond, msg):
+              print(("  OK   " if cond else "  FAIL ") + msg)
+              if not cond:
+                  problems.append(msg)
+
+          mbr = data[:512]
+          check(mbr[510:512] == b'\x55\xaa', 'MBR signature 55aa')
+          check(data[512:520] == b'EFI PART', 'GPT header present')
+
+          ents = []
+          for i in range(4):
+              e = mbr[446 + 16 * i:446 + 16 * (i + 1)]
+              if e != b'\x00' * 16:
+                  ents.append((e[4], e[0] == 0x80))
+          has_ee = any(t == 0xEE for t, _ in ents)
+          hybrid_ok = any(t == 0x83 and b for t, b in ents)
+          if variant == 'gpt':
+              check(has_ee, 'MBR is protective (0xEE entry present)')
+              check(not hybrid_ok, 'gpt variant has no bootable 0x83 hybrid entry')
+          else:
+              # gdisk only writes the 0xEE protector when there is room to protect,
+              # so its presence is optional on the hybrid layout.
+              check(hybrid_ok, 'hybrid variant has a bootable 0x83 entry')
+
+          entry_lba = struct.unpack('<Q', data[512 + 72:512 + 80])[0]
+          rows = data[entry_lba * 512:entry_lba * 512 + 128 * 128]
+          parts = []
+          for i in range(128):
+              pe = rows[i * 128:(i + 1) * 128]
+              if pe[:16] == b'\x00' * 16:
+                  continue
+              parts.append({
+                  'first': struct.unpack('<Q', pe[32:40])[0],
+                  'last': struct.unpack('<Q', pe[40:48])[0],
+                  'attrs': struct.unpack('<Q', pe[48:56])[0],
+                  'name': pe[56:128].decode('utf-16-le').rstrip('\x00'),
+              })
+          check(len(parts) >= 1, 'GPT declares at least one partition')
+          p1 = parts[0]
+          check(p1['name'] == 'RouterOS Boot', f"partition 1 name is {p1['name']!r}")
+          if variant == 'hybrid':
+              check(bool(p1['attrs'] & 0x4), 'partition 1 has the legacy BIOS bootable attribute')
+
+          part = data[p1['first'] * 512:(p1['last'] + 1) * 512]
+          fstype = part[54:62].strip(b'\x00 ') or part[82:90].strip(b'\x00 ')
+          is_fat = part[0] in (0xEB, 0xE9) and fstype in (b'FAT12', b'FAT16', b'FAT32')
+          check(is_fat, f'partition 1 boot sector looks like FAT (type string {fstype!r})')
+          check(part[1024 + 56:1024 + 58] != b'\x53\xef',
+                'partition 1 no longer carries an ext2 superblock')
+          check(b'BOOTX64' in part.upper() or b'BOOTAA64' in part.upper(),
+                'partition 1 contains an EFI boot loader')
+          used = sum(1 for i in range(0, len(part), 4096) if any(part[i:i + 4096]))
+          check(used > 0, f'partition 1 holds data ({used} non-empty 4K blocks)')
+
+          if problems:
+              print(f"::error::built image failed verification for variant {variant}: "
+                    + '; '.join(problems))
+              sys.exit(1)
+          print(f"built image OK for variant {variant}")
+          PYVERIFY
 
       - name: Zip images
         env:

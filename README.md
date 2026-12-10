@@ -44,11 +44,11 @@ sha256sum -c SHA256SUMS-gpt.txt --ignore-missing
 
 推送即部署。往 `master` 推一次，流水线就会：
 
-1. 下载官方 `chr-<版本>.img.zip`；
-2. 转成 qcow2，把第一分区格式化为 FAT 并同步原文件；
-3. 按变体整形分区表（`gpt` 纯 GPT / `hybrid` GPT + Hybrid MBR）；
-4. 断言分区表正确（GPT 存在、MBR 形态符合预期、p1 是 `EF00`、hybrid 带 legacy BIOS bootable 属性），断言不过直接失败，不会发半成品；
-5. 转出 6 种格式、打包、生成 sha256 清单；
+1. 下载官方 `chr-<版本>.img.zip`，转成 qcow2；
+2. 先按变体整形分区表（`gpt` 纯 GPT / `hybrid` GPT + Hybrid MBR）并断言分区表正确（GPT 存在、MBR 形态符合预期、p1 是 `EF00`、hybrid 带 legacy BIOS bootable 属性）。**分区表手术必须排在格式化之前**：GPT 元数据和第一分区头部落在同一个 qcow2 簇里，两个写流交叉会把第一分区头写回成旧的 ext2；
+3. 再把第一分区格式化为 FAT、同步原文件；
+4. 转出 6 种格式、打包、生成 sha256 清单；
+5. 从成品 qcow2 回读一遍再断言一次：第一分区是 FAT、不再带 ext2 超级块、EFI 引导文件在，且 MBR 形态对得上。任何一条不过就直接失败，不会发半成品；
 6. 两个变体都成功后，`publish` job 一次性把 12 个包上传到 tag = 版本号的 Release，并标记为 latest。
 
 ### 换版本
