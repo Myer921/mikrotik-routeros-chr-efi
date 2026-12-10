@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 env:
-  ROUTEROS_VERSION: 7.22.2
+  ROUTEROS_VERSION: 7.23.8
 
 # Never let two pushes fight over the same release tag.
 concurrency:

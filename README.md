@@ -57,7 +57,7 @@ sha256sum -c SHA256SUMS-gpt.txt --ignore-missing
 
 ```yaml
 env:
-  ROUTEROS_VERSION: 7.22.2
+  ROUTEROS_VERSION: 7.23.8
 ```
 
 不想改文件也能发版：手动触发 `build` workflow，在 `version` 输入框填版本号（留空则用上面的默认值）。
@@ -65,7 +65,7 @@ env:
 ### 手动触发
 
 ```bash
-gh workflow run build.yml -f version=7.22.2
+gh workflow run build.yml -f version=7.23.8
 gh run watch
 ```
 
