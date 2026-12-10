@@ -1,18 +1,85 @@
 # mikrotik-routeros-chr-efi
 
-Build MikroTik RouterOS CHR EFI Image!
+把 MikroTik RouterOS CHR 原始镜像改造成可 EFI 启动、并且一次构建同时产出**纯 GPT** 与**混合 GPT/MBR** 两种布局的镜像。
 
-See [build.yml](.github/workflows/build.yml) for more.
+成品在 [Releases](https://github.com/Myer921/mikrotik-routeros-chr-efi/releases/latest) 下载。
 
-Download form [release](https://github.com/alecthw/mikrotik-routeros-chr-efi/releases).
+## 原理
 
-## Info
+RouterOS chr-7.x 自带 EFI 引导文件，但出厂分区表的第一分区类型是 `ext2` 的文件系统布局，固件认不出来。
+把第一分区重新格式化为 `fat` 并原样同步文件后，EFI 就能从它启动。
 
-RouterOS chr-7.x has contained efi boot files. But it's partition type is `ext2`.
+在这之上做分区表整形，得到两种变体：
 
-System can be boot from efi after changing the partition type from `ext2` to `fat`.
+| 变体 | 分区表 | 启动方式 | 适用 |
+| --- | --- | --- | --- |
+| `gpt` | 纯 GPT，p1 类型 `EF00` (EFI System)，p2 保持原类型 | UEFI 专用 | OVMF / 纯 UEFI 的虚拟化平台 |
+| `hybrid` | GPT + Hybrid MBR，p1 额外带 `legacy BIOS bootable` 属性，p1/p2 写进 MBR（p1 = `0x83` 且可启动） | UEFI + Legacy BIOS | 老固件、开了 CSM 的环境、物理机 |
 
-Other, make `Hybrid MBR`
+两个变体都由同一次流水线构建，产物一起上传到同一个 Release，不用再分两个页面找。
+
+## 下载
+
+每个 Release 包含 **12 个包 + 2 个校验清单**：
+
+```
+chr-<版本>-gpt-qcow2.zip      chr-<版本>-hybrid-qcow2.zip
+chr-<版本>-gpt-vmdk.zip       chr-<版本>-hybrid-vmdk.zip
+chr-<版本>-gpt-vhd.zip        chr-<版本>-hybrid-vhd.zip
+chr-<版本>-gpt-vhdx.zip       chr-<版本>-hybrid-vhdx.zip
+chr-<版本>-gpt-vdi.zip        chr-<版本>-hybrid-vdi.zip
+chr-<版本>-gpt-img.zip        chr-<版本>-hybrid-img.zip
+SHA256SUMS-gpt.txt            SHA256SUMS-hybrid.txt
+```
+
+格式对应平台：`qcow2` → KVM / Proxmox / Incus，`vmdk` → VMware，`vhd`/`vhdx` → Hyper-V，`vdi` → VirtualBox，`img` → 裸磁盘。
+
+解压后校验（以 gpt 的 qcow2 为例）：
+
+```bash
+sha256sum -c SHA256SUMS-gpt.txt --ignore-missing
+```
+
+## 构建
+
+推送即部署。往 `master` 推一次，流水线就会：
+
+1. 下载官方 `chr-<版本>.img.zip`；
+2. 转成 qcow2，把第一分区格式化为 FAT 并同步原文件；
+3. 按变体整形分区表（`gpt` 纯 GPT / `hybrid` GPT + Hybrid MBR）；
+4. 断言分区表正确（GPT 存在、MBR 形态符合预期、p1 是 `EF00`、hybrid 带 legacy BIOS bootable 属性），断言不过直接失败，不会发半成品；
+5. 转出 6 种格式、打包、生成 sha256 清单；
+6. 两个变体都成功后，`publish` job 一次性把 12 个包上传到 tag = 版本号的 Release，并标记为 latest。
+
+### 换版本
+
+改 `.github/workflows/build.yml` 里的这一行，推送即可：
+
+```yaml
+env:
+  ROUTEROS_VERSION: 7.22.2
+```
+
+不想改文件也能发版：手动触发 `build` workflow，在 `version` 输入框填版本号（留空则用上面的默认值）。
+
+### 手动触发
+
+```bash
+gh workflow run build.yml -f version=7.22.2
+gh run watch
+```
+
+### 说明
+
+- 只改 `*.md` 的推送不会触发构建（`paths-ignore`）。
+- 同一个 tag 重复发布会先清空旧资产再上传，用 `allowUpdates` + `removeArtifacts` 保证幂等；`concurrency` 保证两次推送不会互相踩。
+- 历史 tag（`7.22.2_GPT`、`7.18.2_GPT`、`7.15.3` 等）保持原样，旧下载链接继续有效。
+
+## 参考
+
+上游：[alecthw/mikrotik-routeros-chr-efi](https://github.com/alecthw/mikrotik-routeros-chr-efi)
+
+手工做 Hybrid MBR 的 gdisk 交互序列：
 
 ```bash
 (

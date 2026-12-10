@@ -1,116 +1,245 @@
 name: build
 
+# Push to master = build every variant and publish one release.
+# Keep ROUTEROS_VERSION as the single place to bump the version.
+
 on:
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - '**.md'
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'RouterOS version (empty = ROUTEROS_VERSION below)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
+env:
+  ROUTEROS_VERSION: 7.22.2
+
+# Never let two pushes fight over the same release tag.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
-    permissions:
-      contents: write # for release creation
-
-    name: Build ${{matrix.version}}
-
+    name: Build ${{ matrix.variant }}
     runs-on: ubuntu-latest
-
     if: github.event.repository.owner.id == github.event.sender.id || ! github.event.sender.id
-
     strategy:
       fail-fast: false
-      # max-parallel: 2
       matrix:
-        version:
-          # - 6.49.10
-          - 7.22.2
-
+        variant:
+          - gpt
+          - hybrid
     steps:
+      - name: Resolve version
+        id: ver
+        env:
+          RAW_INPUT: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          V="${RAW_INPUT:-$ROUTEROS_VERSION}"
+          if [ -z "$V" ]; then
+            echo "::error::no version resolved"
+            exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "resolved version: $V / variant: ${{ matrix.variant }}"
+
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Check server configuration
         run: |
           echo -e "--------------------------CPU Info--------------------------"
-          echo "CPU Physical Num: $(cat /proc/cpuinfo| grep "physical id"| sort| uniq| wc -l)"
-          echo -e "CPU Core Num: $(cat /proc/cpuinfo | grep name | cut -f2 -d: | uniq -c) \n"
+          echo "CPU Physical Num: $(grep -c 'physical id' /proc/cpuinfo)"
+          echo "CPU Model: $(grep -m1 'model name' /proc/cpuinfo | cut -f2 -d:)"
           echo "--------------------------Memory Info--------------------------"
-          echo "Installed Memory Details:"
-          sudo lshw -short -C memory | grep GiB
-          echo -e "\n"
+          free -h
           echo "---------------------------Disk Info---------------------------"
-          echo -e  "Disk Num: $(ls /dev/sd* | grep -v [1-9] | wc -l) \n"
-          echo "Disk Details:"
           df -Th
 
       - name: Initialize environment
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo -E apt update
-          sudo -E apt -y install curl qemu-utils rsync unzip zip
-          sudo -E timedatectl set-timezone "Asia/Shanghai"
+          sudo -E apt-get update
+          sudo -E apt-get -y install curl qemu-utils rsync unzip zip gdisk dosfstools kmod
+          sudo -E timedatectl set-timezone "Asia/Shanghai" || true
 
       - name: Load nbd module
         run: |
           sudo -E modprobe nbd
+          lsmod | grep -q nbd
 
       - name: Download
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          curl -skL --retry 3 --connect-timeout 3 -o chr.img.zip https://download.mikrotik.com/routeros/${{matrix.version}}/chr-${{matrix.version}}.img.zip
-          unzip chr.*.zip
-          rm -rf chr.*.zip
+          set -euo pipefail
+          curl -skL --retry 3 --connect-timeout 10 \
+            -o chr.img.zip "https://download.mikrotik.com/routeros/${VERSION}/chr-${VERSION}.img.zip"
+          unzip -o chr.*.zip
+          rm -f chr.*.zip
+          ls -l chr-*.img
 
       - name: Convert to qcow2
         run: |
+          set -euo pipefail
           qemu-img convert -f raw -O qcow2 chr-*.img chr.qcow2
           cp -af chr.qcow2 chr-efi.qcow2
-          rm -rf chr-*.img
+          rm -f chr-*.img
+          qemu-img info chr-efi.qcow2
 
-      - name: Connect ndb
+      - name: Connect nbd
         run: |
+          set -euo pipefail
           sudo -E qemu-nbd -c /dev/nbd0 chr.qcow2
           sudo -E qemu-nbd -c /dev/nbd1 chr-efi.qcow2
+          for _ in $(seq 1 30); do
+            if [ -b /dev/nbd0p1 ] && [ -b /dev/nbd1p1 ]; then break; fi
+            sleep 1
+          done
+          lsblk -o NAME,SIZE,TYPE,FSTYPE /dev/nbd0 /dev/nbd1 || true
+          [ -b /dev/nbd0p1 ] && [ -b /dev/nbd1p1 ]
 
       - name: Format boot partition
         run: |
           sudo -E mkfs -t fat /dev/nbd1p1
 
-      - name: Create tmp dir
+      - name: Mount and sync files
         run: |
-          sudo -E rm -rf /tmp/chr*
-          sudo -E mkdir /tmp/chr-bios/
-          sudo -E mkdir /tmp/chr-efi/
+          set -euo pipefail
+          sudo -E mkdir -p /mnt/chr-bios /mnt/chr-efi
+          sudo -E mount /dev/nbd0p1 /mnt/chr-bios
+          sudo -E mount /dev/nbd1p1 /mnt/chr-efi
+          sudo -E rsync -a /mnt/chr-bios/ /mnt/chr-efi/
+          sudo -E sync
+          A=$(sudo -E find /mnt/chr-bios -mindepth 1 | wc -l)
+          B=$(sudo -E find /mnt/chr-efi -mindepth 1 | wc -l)
+          echo "source entries: $A / target entries: $B"
+          sudo -E du -sh /mnt/chr-bios /mnt/chr-efi
+          if [ "$B" -eq 0 ] || [ "$A" -ne "$B" ]; then
+            echo "::error::boot partition sync mismatch (source=$A target=$B)"
+            sudo -E umount /mnt/chr-bios /mnt/chr-efi || true
+            exit 1
+          fi
+          sudo -E umount /mnt/chr-bios
+          sudo -E umount /mnt/chr-efi
+          sudo -E rmdir /mnt/chr-bios /mnt/chr-efi
 
-      - name: Mount
+      - name: Convert partition table to GPT
+        if: matrix.variant == 'gpt'
         run: |
-          sudo -E mount /dev/nbd0p1 /tmp/chr-bios/
-          sudo -E mount /dev/nbd1p1 /tmp/chr-efi/
+          set -euo pipefail
+          (
+          echo 2 # use GPT
+          echo x # extra functionality
+          echo e # relocate backup data structures to the end of the disk
+          echo r # Recovery/transformation
+          echo f # load MBR and build fresh GPT from it
+          echo y # Warning! This will destroy the currently defined partitions! Proceed? (Y/N):
+          echo m # return to main menu
+          echo t # change partition code
+          echo 1 # select first partition
+          echo EF00 # Hex code or GUID (EFI system)
+          echo c # change a partition's name
+          echo 1 # Partition number (1-2):
+          echo RouterOS Boot # Enter name:
+          echo c # change a partition's name
+          echo 2 # Partition number (1-2):
+          echo RouterOS # Enter name:
+          echo w # write changes to disk
+          echo y # confirm
+          ) | sudo -E gdisk /dev/nbd1
 
-      - name: Sync files
+      - name: Convert partition table to GPT + Hybrid MBR
+        if: matrix.variant == 'hybrid'
         run: |
-          sudo -E rsync -a /tmp/chr-bios/ /tmp/chr-efi/
+          set -euo pipefail
+          (
+          echo 2 # use GPT
+          echo x # extra functionality
+          echo e # relocate backup data structures to the end of the disk
+          echo r # Recovery/transformation
+          echo f # load MBR and build fresh GPT from it
+          echo y # Warning! This will destroy the currently defined partitions! Proceed? (Y/N):
+          echo x # extra functionality
+          echo a # set attributes
+          echo 1 # Partition number (1-2):
+          echo 2 # Toggle which attribute field (0-63, 64 or <Enter> to exit):
+          echo   # Toggle which attribute field (0-63, 64 or <Enter> to exit):
+          echo m # return to main menu
+          echo t # change partition code
+          echo 1 # select first partition
+          echo EF00 # Hex code or GUID (L to show codes, Enter = EF00):
+          echo c # change a partition's name
+          echo 1 # Partition number (1-2):
+          echo RouterOS Boot # Enter name:
+          echo c # change a partition's name
+          echo 2 # Partition number (1-2):
+          echo RouterOS # Enter name:
+          echo x # extra functionality
+          echo r # Recovery/transformation
+          echo h # Hybrid MBR
+          echo 1 2 # partitions added to the hybrid MBR
+          echo n # Place EFI GPT (0xEE) partition first in MBR (good for GRUB)? (Y/N)
+          echo 83 # Enter an MBR hex code (default 83)
+          echo y # Set the bootable flag? (Y/N)
+          echo 83 # Enter an MBR hex code (default 83)
+          echo n # Set the bootable flag? (Y/N)
+          echo n # Unused partition space(s) found. Use one to protect more partitions? (Y/N)
+          echo w # write changes to disk
+          echo y # confirm
+          ) | sudo -E gdisk /dev/nbd1
 
-      - name: Umount
+      - name: Verify partition table
+        env:
+          VARIANT: ${{ matrix.variant }}
         run: |
-          sudo -E umount /dev/nbd0p1
-          sudo -E umount /dev/nbd1p1
+          set -euo pipefail
+          sudo -E gdisk -l /dev/nbd1 | tee gdisk-report.txt
+          grep -q 'GPT: present' gdisk-report.txt || {
+            echo "::error::GPT is not present on the image"; exit 1; }
+          grep -q 'EF00' gdisk-report.txt || {
+            echo "::error::boot partition is not EFI System (EF00)"; exit 1; }
+          if [ "$VARIANT" = "gpt" ]; then
+            grep -q 'MBR: protective' gdisk-report.txt || {
+              echo "::error::expected MBR: protective for the gpt variant"; exit 1; }
+            if grep -q 'MBR: hybrid' gdisk-report.txt; then
+              echo "::error::gpt variant must not carry a hybrid MBR"; exit 1
+            fi
+          else
+            grep -q 'MBR: hybrid' gdisk-report.txt || {
+              echo "::error::expected MBR: hybrid for the hybrid variant"; exit 1; }
+            sudo -E sgdisk -i 1 /dev/nbd1 | tee sgdisk-info.txt
+            grep -qE 'Attribute flags: 0*4$' sgdisk-info.txt || {
+              echo "::error::partition 1 is missing the legacy BIOS bootable attribute"; exit 1; }
+          fi
+          echo "partition table OK for variant: $VARIANT"
 
-      - name: remove tmp dir
+      - name: Disconnect nbd
+        if: always()
         run: |
-          sudo -E rm -rf /tmp/chr*
-
-      - name: Disconnect ndb
-        run: |
-          sudo -E qemu-nbd -d /dev/nbd0
-          sudo -E qemu-nbd -d /dev/nbd1
+          sudo -E umount /dev/nbd0p1 2>/dev/null || true
+          sudo -E umount /dev/nbd1p1 2>/dev/null || true
+          sudo -E qemu-nbd -d /dev/nbd0 || true
+          sudo -E qemu-nbd -d /dev/nbd1 || true
 
       - name: Remove old
         run: |
-          rm -rf chr.qcow2
+          rm -f chr.qcow2
 
       - name: Convert images
         run: |
+          set -euo pipefail
           mkdir -p ./Firmware/
           cp -f chr-efi.qcow2 ./Firmware/
           qemu-img convert -f qcow2 -O vmdk chr-efi.qcow2 ./Firmware/chr-efi.vmdk
@@ -121,23 +250,114 @@ jobs:
           ls -l ./Firmware
 
       - name: Zip images
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          VARIANT: ${{ matrix.variant }}
         run: |
+          set -euo pipefail
           cd ./Firmware/
-          zip chr-${{matrix.version}}.qcow2.zip chr-efi.qcow2
-          zip chr-${{matrix.version}}.vmdk.zip chr-efi.vmdk
-          zip chr-${{matrix.version}}.vhd.zip chr-efi.vhd
-          zip chr-${{matrix.version}}.vhdx.zip chr-efi.vhdx
-          zip chr-${{matrix.version}}.vdi.zip chr-efi.vdi
-          zip chr-${{matrix.version}}.img.zip chr-efi.img
-          ls -l ./
+          for ext in qcow2 vmdk vhd vhdx vdi img; do
+            zip -q "chr-${VERSION}-${VARIANT}-${ext}.zip" "chr-efi.${ext}"
+          done
+          rm -f chr-efi.qcow2 chr-efi.vmdk chr-efi.vhd chr-efi.vhdx chr-efi.vdi chr-efi.img
+          sha256sum ./*.zip > "SHA256SUMS-${VARIANT}.txt"
+          ls -l
+          cat "SHA256SUMS-${VARIANT}.txt"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.variant }}
+          path: |
+            Firmware/*.zip
+            Firmware/SHA256SUMS-*.txt
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.event.repository.owner.id == github.event.sender.id || ! github.event.sender.id
+    permissions:
+      contents: write # for release creation
+    steps:
+      - name: Resolve version
+        id: ver
+        env:
+          RAW_INPUT: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          V="${RAW_INPUT:-$ROUTEROS_VERSION}"
+          if [ -z "$V" ]; then
+            echo "::error::no version resolved"
+            exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "publishing version: $V"
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify complete asset set
+        run: |
+          set -euo pipefail
+          ls -l dist
+          COUNT=$(ls -1 dist/*.zip | wc -l)
+          echo "zip count: $COUNT"
+          if [ "$COUNT" -ne 12 ]; then
+            echo "::error::expected 12 zip assets (2 variants x 6 formats), got $COUNT"
+            exit 1
+          fi
+          for v in gpt hybrid; do
+            ls -1 dist/*"-${v}"-*.zip >/dev/null || {
+              echo "::error::missing assets for variant: $v"; exit 1; }
+            test -f "dist/SHA256SUMS-${v}.txt" || {
+              echo "::error::missing checksum file for variant: $v"; exit 1; }
+          done
+
+      - name: Build release body
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## RouterOS CHR ${VERSION} — EFI boot images"
+            echo
+            echo "一次构建产出两种分区布局，按你的虚拟机固件选一个："
+            echo
+            echo "| 变体 | 启动方式 | 分区表 | 文件名 |"
+            echo "| --- | --- | --- | --- |"
+            echo "| \`gpt\` | UEFI 专用 | 纯 GPT，p1 = EF00 (EFI System) | \`chr-${VERSION}-gpt-<格式>.zip\` |"
+            echo "| \`hybrid\` | UEFI + Legacy BIOS | GPT + Hybrid MBR，p1 带 legacy BIOS bootable 属性 | \`chr-${VERSION}-hybrid-<格式>.zip\` |"
+            echo
+            echo "格式：\`qcow2\` / \`vmdk\` / \`vhd\` / \`vhdx\` / \`vdi\` / \`img\`。"
+            echo "旧的主板固件或启用 CSM 的环境用 \`hybrid\`；纯 UEFI / OVMF 环境用 \`gpt\`。"
+            echo
+            echo "### 校验"
+            echo
+            echo '```'
+            cat dist/SHA256SUMS-gpt.txt dist/SHA256SUMS-hybrid.txt
+            echo '```'
+            echo
+            echo "### 文件清单"
+            echo
+            for f in dist/*.zip; do echo "- \`$(basename "$f")\` ($(du -h "$f" | cut -f1))"; done
+          } > release-body.md
+          cat release-body.md
 
       - name: Upload Firmware to release
         uses: ncipollo/release-action@v1
         with:
-          name: ${{matrix.version}}
+          name: ${{ steps.ver.outputs.version }}
+          tag: ${{ steps.ver.outputs.version }}
+          commit: master
           allowUpdates: true
           removeArtifacts: true
-          tag: ${{matrix.version}}
-          commit: master
+          makeLatest: "true"
+          artifacts: 'dist/*.zip,dist/SHA256SUMS-*.txt'
+          bodyFile: release-body.md
           token: ${{ secrets.GITHUB_TOKEN }}
-          artifacts: ./Firmware/*.zip
